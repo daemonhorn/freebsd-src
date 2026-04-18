@@ -109,6 +109,7 @@
 #include <net/if.h>
 #include <net/if_clone.h>
 #include <net/if_dl.h>
+#include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/if_var.h>
 #include <net/if_private.h>
@@ -303,6 +304,7 @@ struct bridge_softc {
 	struct epoch_context	sc_epoch_ctx;
 	ifbr_flags_t		sc_flags;	/* bridge flags */
 	ether_vlanid_t		sc_defpvid;	/* default PVID */
+	struct ifmedia		sc_media;	/* fake media information */
 };
 
 VNET_DEFINE_STATIC(struct sx, bridge_list_sx);
@@ -317,6 +319,8 @@ VNET_DEFINE_STATIC(uma_zone_t, bridge_rtnode_zone);
 static int	bridge_clone_create(struct if_clone *, char *, size_t,
 		    struct ifc_data *, struct ifnet **);
 static int	bridge_clone_destroy(struct if_clone *, struct ifnet *, uint32_t);
+static int	bridge_media_change(struct ifnet *);
+static void	bridge_media_status(struct ifnet *, struct ifmediareq *);
 
 static int	bridge_ioctl(struct ifnet *, u_long, caddr_t);
 static void	bridge_mutecaps(struct bridge_softc *);
@@ -892,6 +896,10 @@ bridge_clone_create(struct if_clone *ifc, char *name, size_t len,
 	ether_ifattach(ifp, sc->sc_defaddr.octet);
 	/* Now undo some of the damage... */
 	ifp->if_baudrate = 0;
+
+	ifmedia_init(&sc->sc_media, 0, bridge_media_change, bridge_media_status);
+	ifmedia_add(&sc->sc_media, IFM_ETHER | IFM_AUTO, 0, NULL);
+	ifmedia_set(&sc->sc_media, IFM_ETHER | IFM_AUTO);
 #ifdef VIMAGE
 	ifp->if_reassign = bridge_reassign;
 #endif
@@ -922,6 +930,32 @@ bridge_clone_destroy_cb(struct epoch_context *ctx)
 
 	BRIDGE_LOCK_DESTROY(sc);
 	free(sc, M_DEVBUF);
+}
+
+/*
+ * bridge_media_change:
+ *
+ *	Media change callback; bridge(4) ignores media change requests.
+ */
+static int
+bridge_media_change(struct ifnet *ifp)
+{
+
+	/* Ignore. */
+	return (0);
+}
+
+/*
+ * bridge_media_status:
+ *
+ *	Report bridge media status as Ethernet with auto-negotiation active.
+ */
+static void
+bridge_media_status(struct ifnet *ifp, struct ifmediareq *ifmr)
+{
+
+	ifmr->ifm_status = IFM_ACTIVE | IFM_AVALID;
+	ifmr->ifm_active = IFM_ETHER | IFM_FDX;
 }
 
 /*
@@ -959,6 +993,7 @@ bridge_clone_destroy(struct if_clone *ifc, struct ifnet *ifp, uint32_t flags)
 	BRIDGE_LIST_UNLOCK();
 
 	bstp_detach(&sc->sc_stp);
+	ifmedia_removeall(&sc->sc_media);
 #ifdef ALTQ
 	IFQ_PURGE(&ifp->if_snd);
 #endif
@@ -1120,6 +1155,13 @@ bridge_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 			sc->sc_ifp->if_mtu = ifr->ifr_mtu;
 		}
 		break;
+	case SIOCSIFMEDIA:
+	case SIOCGIFMEDIA:
+		BRIDGE_UNLOCK(sc);
+		error = ifmedia_ioctl(ifp, ifr, &sc->sc_media, cmd);
+		BRIDGE_LOCK(sc);
+		break;
+
 	default:
 		/*
 		 * drop the lock as ether_ioctl() will call bridge_start() and
